@@ -89,15 +89,18 @@ export function createApp(secret) {
 
   if (
     typeof email !== "string" ||
+    email.length > 254 ||
+    !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) ||
     typeof password !== "string" ||
     Buffer.byteLength(password) > 72
   ) {
     throw new DomainError("Invalid email or password.", 401);
   }
 
-  const u = await User.findOne({
-    email: email.trim().toLowerCase(),
-  }).select("+passwordHash");
+  const u = await User.findOne(
+    { email: email.trim().toLowerCase() },
+    { name: 1, email: 1, passwordHash: 1 }
+  );
 
   if (
     !u ||

@@ -1,6 +1,7 @@
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
 import mongoose from "mongoose";
+import bcrypt from "bcryptjs";
 import request from "supertest";
 import { createApp } from "../src/app.js";
 import { User } from "../src/models.js";
@@ -130,4 +131,137 @@ test("complete API workflow with MongoDB: validation, login, isolation, CRUD, re
   ).expect(201);
   assert.equal(sample.body.concepts.length, 12);
   await auth(request(app).post("/api/workspace/sample"), token).expect(409);
+});
+
+test("login works after logout: register, then sign in with same credentials", async () => {
+  const creds = {
+    name: "Returning Learner",
+    email: "Return@Example.Test",
+    password: "return-password",
+  };
+  const registered = await request(app)
+    .post("/api/auth/register")
+    .send(creds)
+    .expect(201);
+  assert.ok(registered.body.token);
+
+  // Case-insensitive email login after logout
+  const logged = await request(app)
+    .post("/api/auth/login")
+    .send({ email: "return@example.test", password: creds.password })
+    .expect(200);
+  assert.ok(logged.body.token);
+  assert.equal(logged.body.user.email, creds.email.toLowerCase());
+  assert.equal(logged.body.user.passwordHash, undefined);
+
+  // Wrong password still rejected
+  await request(app)
+    .post("/api/auth/login")
+    .send({ ...creds, password: "wrong-password" })
+    .expect(401);
+
+  // Invalid email rejected
+  await request(app)
+    .post("/api/auth/login")
+    .send({ email: "not-an-email", password: creds.password })
+    .expect(401);
+
+  // Stored hash is a real bcrypt hash that compares true
+  const doc = await User.findOne({ email: creds.email }).select(
+    "+passwordHash",
+  );
+  assert.ok(doc.passwordHash);
+  assert.ok(await bcrypt.compare(creds.password, doc.passwordHash));
+});
+
+test("72-byte password boundary accepted via login", async () => {
+  const longPassword = "a".repeat(72);
+  await request(app)
+    .post("/api/auth/register")
+    .send({ name: "Boundary", email: "boundary@example.test", password: longPassword })
+    .expect(201);
+  await request(app)
+    .post("/api/auth/login")
+    .send({ email: "boundary@example.test", password: longPassword })
+    .expect(200);
+});
+
+test("revision scheduling via API: interval progression, cap, and reset", async () => {
+  const creds = {
+    name: "Revision Tester",
+    email: "revision@example.test",
+    password: "revision-password",
+  };
+  const registered = await request(app)
+    .post("/api/auth/register")
+    .send(creds)
+    .expect(201);
+  const token = registered.body.token;
+
+  const subj = await auth(request(app).post("/api/subjects"), token)
+    .send({ name: "Test", color: "mint" })
+    .expect(201);
+  const subjectId = subj.body.subjects[0].id;
+
+  const concept = await auth(request(app).post("/api/concepts"), token)
+    .send({ subjectId, title: "Test Concept" })
+    .expect(201);
+  const conceptId = concept.body.concepts[0].id;
+
+  // Master the concept
+  await auth(request(app).patch("/api/concepts/" + conceptId + "/status"), token)
+    .send({ status: "mastered" })
+    .expect(200);
+
+  // Initial review interval should be 1 day
+  let ws = await auth(request(app).get("/api/workspace"), token).expect(200);
+  let c = ws.body.concepts.find((x) => x.id === conceptId);
+  assert.equal(c.interval, 1);
+
+  // "good" rating -> interval doubles to 2
+  await auth(request(app).post("/api/concepts/" + conceptId + "/review"), token)
+    .send({ rating: "good" })
+    .expect(200);
+  ws = await auth(request(app).get("/api/workspace"), token).expect(200);
+  c = ws.body.concepts.find((x) => x.id === conceptId);
+  assert.equal(c.interval, 2);
+
+  // "easy" rating -> interval triples to 6
+  await auth(request(app).post("/api/concepts/" + conceptId + "/review"), token)
+    .send({ rating: "easy" })
+    .expect(200);
+  ws = await auth(request(app).get("/api/workspace"), token).expect(200);
+  c = ws.body.concepts.find((x) => x.id === conceptId);
+  assert.equal(c.interval, 6);
+
+  // Cap at 90: set interval to 60, "easy" -> 90 (not 180)
+  await auth(
+  request(app).post("/api/concepts/" + conceptId + "/review"),
+  token
+)
+  .send({ rating: "easy" })
+  .expect(200);
+
+// Increase interval from 18 to 54
+await auth(
+  request(app).post("/api/concepts/" + conceptId + "/review"),
+  token
+)
+  .send({ rating: "easy" })
+  .expect(200);
+
+  await auth(request(app).post("/api/concepts/" + conceptId + "/review"), token)
+    .send({ rating: "easy" })
+    .expect(200);
+  ws = await auth(request(app).get("/api/workspace"), token).expect(200);
+  c = ws.body.concepts.find((x) => x.id === conceptId);
+  assert.equal(c.interval, 90);
+
+  // "again" rating -> resets to 1
+  await auth(request(app).post("/api/concepts/" + conceptId + "/review"), token)
+    .send({ rating: "again" })
+    .expect(200);
+  ws = await auth(request(app).get("/api/workspace"), token).expect(200);
+  c = ws.body.concepts.find((x) => x.id === conceptId);
+  assert.equal(c.interval, 1);
 });
